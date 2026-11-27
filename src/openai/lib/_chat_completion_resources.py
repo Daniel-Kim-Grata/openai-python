@@ -9,7 +9,7 @@ import httpx2
 import pydantic
 
 from openai._types import Body, Omit, Query, Headers, NotGiven, SequenceNotStr, omit, not_given
-from openai._utils import maybe_transform, async_maybe_transform
+from openai._utils import is_mapping, maybe_transform, async_maybe_transform
 from openai._streaming import Stream
 from openai.types.chat import ChatCompletionAudioParam, completion_create_params
 from openai._base_client import make_request_options
@@ -36,6 +36,15 @@ from openai.types.chat.chat_completion_tool_choice_option_param import ChatCompl
 
 if TYPE_CHECKING:
     from openai.resources.chat.completions.completions import Completions, AsyncCompletions
+
+
+def _expected_stream_choice_count(n: int | None | Omit, extra_body: Body | None) -> int | None:
+    # Match request assembly's precedence without serializing or reading the body.
+    count = extra_body.get("n", n) if is_mapping(extra_body) else n
+    # Leave the default/single-choice stream and unspecified provider behavior alone.
+    if isinstance(count, int) and count > 1:
+        return count
+    return None
 
 
 def parse(
@@ -377,6 +386,7 @@ def stream(
         api_request,
         response_format=response_format,
         input_tools=chat_completion_tools,
+        expected_choice_count=_expected_stream_choice_count(n, extra_body),
     )
 
 
@@ -480,6 +490,7 @@ def async_stream(
         api_request,
         response_format=response_format,
         input_tools=chat_completion_tools,
+        expected_choice_count=_expected_stream_choice_count(n, extra_body),
     )
 
 

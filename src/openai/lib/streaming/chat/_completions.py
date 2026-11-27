@@ -5,6 +5,7 @@ from types import TracebackType
 from typing import TYPE_CHECKING, Generic, Callable, Iterable, Awaitable, AsyncIterator, cast
 from typing_extensions import Self, Iterator, assert_never
 
+import httpx2
 from jiter import from_json
 
 from ._types import ParsedChoiceSnapshot, ParsedChatCompletionSnapshot, ParsedChatCompletionMessageSnapshot
@@ -37,10 +38,26 @@ from ..._parsing import (
 )
 from ...._streaming import Stream, AsyncStream
 from ....types.chat import ChatCompletionChunk, ParsedChatCompletion, ChatCompletionToolUnionParam
-from ...._exceptions import LengthFinishReasonError, ContentFilterFinishReasonError
+from ...._exceptions import LengthFinishReasonError, APIResponseValidationError, ContentFilterFinishReasonError
 from ....types.chat.chat_completion import Moderation, ChoiceLogprobs
 from ....types.chat.chat_completion_chunk import Choice as ChoiceChunk
 from ....types.chat.completion_create_params import ResponseFormat as ResponseFormatParam
+
+
+def _validate_choice_count(
+    completion: ParsedChatCompletion[ResponseFormatT],
+    response: httpx2.Response,
+    expected: int | None,
+) -> ParsedChatCompletion[ResponseFormatT]:
+    if expected is not None:
+        count = len({choice.index for choice in completion.choices})
+        if count < expected:
+            raise APIResponseValidationError(
+                response,
+                body=None,
+                message=f"Incomplete chat completion stream: expected {expected} choices, received {count}.",
+            )
+    return completion
 
 
 class ChatCompletionStream(Generic[ResponseFormatT]):
@@ -58,11 +75,13 @@ class ChatCompletionStream(Generic[ResponseFormatT]):
         raw_stream: Stream[ChatCompletionChunk],
         response_format: type[ResponseFormatT] | ResponseFormatParam | Omit,
         input_tools: Iterable[ChatCompletionToolUnionParam] | Omit,
+        expected_choice_count: int | None = None,
     ) -> None:
         self._raw_stream = raw_stream
         self._response = raw_stream.response
         self._iterator = self.__stream__()
         self._state = ChatCompletionStreamState(response_format=response_format, input_tools=input_tools)
+        self._expected_choice_count = expected_choice_count
 
     def __next__(self) -> ChatCompletionStreamEvent[ResponseFormatT]:
         return self._iterator.__next__()
@@ -97,9 +116,12 @@ class ChatCompletionStream(Generic[ResponseFormatT]):
         If you passed a class type to `.stream()`, the `completion.choices[0].message.parsed`
         property will be the content deserialised into that class, if there was any content returned
         by the API.
+
+        Raises `APIResponseValidationError` if multiple choices were explicitly requested
+        and fewer choices were received.
         """
         self.until_done()
-        return self._state.get_final_completion()
+        return _validate_choice_count(self._state.get_final_completion(), self._response, self._expected_choice_count)
 
     def until_done(self) -> Self:
         """Blocks until the stream has been consumed."""
@@ -139,11 +161,13 @@ class ChatCompletionStreamManager(Generic[ResponseFormatT]):
         *,
         response_format: type[ResponseFormatT] | ResponseFormatParam | Omit,
         input_tools: Iterable[ChatCompletionToolUnionParam] | Omit,
+        expected_choice_count: int | None = None,
     ) -> None:
         self.__stream: ChatCompletionStream[ResponseFormatT] | None = None
         self.__api_request = api_request
         self.__response_format = response_format
         self.__input_tools = input_tools
+        self.__expected_choice_count = expected_choice_count
 
     def __enter__(self) -> ChatCompletionStream[ResponseFormatT]:
         raw_stream = self.__api_request()
@@ -152,6 +176,7 @@ class ChatCompletionStreamManager(Generic[ResponseFormatT]):
             raw_stream=raw_stream,
             response_format=self.__response_format,
             input_tools=self.__input_tools,
+            expected_choice_count=self.__expected_choice_count,
         )
 
         return self.__stream
@@ -181,11 +206,13 @@ class AsyncChatCompletionStream(Generic[ResponseFormatT]):
         raw_stream: AsyncStream[ChatCompletionChunk],
         response_format: type[ResponseFormatT] | ResponseFormatParam | Omit,
         input_tools: Iterable[ChatCompletionToolUnionParam] | Omit,
+        expected_choice_count: int | None = None,
     ) -> None:
         self._raw_stream = raw_stream
         self._response = raw_stream.response
         self._iterator = self.__stream__()
         self._state = ChatCompletionStreamState(response_format=response_format, input_tools=input_tools)
+        self._expected_choice_count = expected_choice_count
 
     async def __anext__(self) -> ChatCompletionStreamEvent[ResponseFormatT]:
         return await self._iterator.__anext__()
@@ -220,9 +247,12 @@ class AsyncChatCompletionStream(Generic[ResponseFormatT]):
         If you passed a class type to `.stream()`, the `completion.choices[0].message.parsed`
         property will be the content deserialised into that class, if there was any content returned
         by the API.
+
+        Raises `APIResponseValidationError` if multiple choices were explicitly requested
+        and fewer choices were received.
         """
         await self.until_done()
-        return self._state.get_final_completion()
+        return _validate_choice_count(self._state.get_final_completion(), self._response, self._expected_choice_count)
 
     async def until_done(self) -> Self:
         """Blocks until the stream has been consumed."""
@@ -262,11 +292,13 @@ class AsyncChatCompletionStreamManager(Generic[ResponseFormatT]):
         *,
         response_format: type[ResponseFormatT] | ResponseFormatParam | Omit,
         input_tools: Iterable[ChatCompletionToolUnionParam] | Omit,
+        expected_choice_count: int | None = None,
     ) -> None:
         self.__stream: AsyncChatCompletionStream[ResponseFormatT] | None = None
         self.__api_request = api_request
         self.__response_format = response_format
         self.__input_tools = input_tools
+        self.__expected_choice_count = expected_choice_count
 
     async def __aenter__(self) -> AsyncChatCompletionStream[ResponseFormatT]:
         raw_stream = await self.__api_request
@@ -275,6 +307,7 @@ class AsyncChatCompletionStreamManager(Generic[ResponseFormatT]):
             raw_stream=raw_stream,
             response_format=self.__response_format,
             input_tools=self.__input_tools,
+            expected_choice_count=self.__expected_choice_count,
         )
 
         return self.__stream
